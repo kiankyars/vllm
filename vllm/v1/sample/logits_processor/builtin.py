@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 from vllm import SamplingParams
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.sample.logits_processor.interface import (
     BatchUpdate,
@@ -18,6 +19,20 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 T = TypeVar("T")
+
+
+@torch.compile(dynamic=True, backend=current_platform.simple_compile_backend)
+def _apply_min_p(logits: torch.Tensor, min_p: torch.Tensor) -> torch.Tensor:
+    """Mask out tokens whose probability is below ``min_p * max_prob``.
+
+    Compiling lets the softmax, max-reduction, threshold comparison and mask
+    fuse into fewer kernels/passes over the ``[num_seqs, vocab_size]`` logits
+    than the eager sequence of ops.
+    """
+    probability_values = torch.softmax(logits, dim=-1)
+    max_probabilities = torch.amax(probability_values, dim=-1, keepdim=True)
+    threshold = max_probabilities * min_p
+    return torch.where(probability_values < threshold, float("-inf"), logits)
 
 
 class MinPLogitsProcessor(LogitsProcessor):
@@ -102,18 +117,7 @@ class MinPLogitsProcessor(LogitsProcessor):
     def apply(self, logits: torch.Tensor) -> torch.Tensor:
         if not self.min_p_count:
             return logits
-
-        # Convert logits to probability distribution
-        probability_values = torch.nn.functional.softmax(logits, dim=-1)
-        # Calculate maximum probabilities per sequence
-        max_probabilities = torch.amax(probability_values, dim=-1, keepdim=True)
-        # Adjust min_p
-        adjusted_min_p = max_probabilities.mul_(self.min_p)
-        # Identify valid tokens using threshold comparison
-        invalid_token_mask = probability_values < adjusted_min_p
-        # Apply mask using boolean indexing
-        logits.masked_fill_(invalid_token_mask, -float("inf"))
-        return logits
+        return _apply_min_p(logits, self.min_p)
 
 
 class LogitBiasLogitsProcessor(LogitsProcessor):
